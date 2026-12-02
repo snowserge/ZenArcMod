@@ -6,7 +6,7 @@ const source = fs.readFileSync(path.join(__dirname, '../zen-safe-close.uc.js'), 
 const moduleSource = source.slice(source.indexOf('// uBlock sync:'));
 const pure = moduleSource.slice(moduleSource.indexOf('  function reconcile('), moduleSource.indexOf('  function activeOwner('));
 const codec = moduleSource.slice(moduleSource.indexOf('  async function hash('), moduleSource.indexOf('  async function connect('));
-function helpers(globals = {}) { return vm.runInNewContext(pure + '\n' + codec + '\n({reconcile, canonical, validate, bridgeFrame, pack, unpack, hash})', { KEY: 'zenarc-ubo-v1.', Uint8Array, ...globals }); }
+function helpers(globals = {}) { return vm.runInNewContext(pure + '\n' + codec + '\n({reconcile, canonical, settingsContent, validate, bridgeFrame, pack, unpack, hash})', { KEY: 'zenarc-ubo-v1.', Uint8Array, ...globals }); }
 const h = helpers();
 const A = 'a'.repeat(32), B = 'b'.repeat(32), C = 'c'.repeat(32);
 const record = (digest, clock) => ({ digest, clock, data: { value: digest } });
@@ -123,10 +123,37 @@ test('temporary rules and local edits are never silently overwritten', async () 
  await assert.rejects(() => f.call('apply', { expected, next: snapshot() }), /Local settings changed/); assert.equal(f.writes.length, 0);
  f.setTemporary(); await assert.rejects(() => f.call('snapshot'), /temporary/);
 });
-test('version and settings-schema mismatches cause no writes', async () => {
- const f = frame(), expected = await f.call('snapshot'); let next = { ...expected, uboVersion: 'other' };
- await assert.rejects(() => f.call('apply', { expected, next }), /same version/); assert.equal(f.writes.length, 0);
- next = { ...expected, userSettings: {} }; await assert.rejects(() => f.call('apply', { expected, next }), /schema/); assert.equal(f.writes.length, 0);
+test('cross-version application succeeds when settings schemas agree', async () => {
+ const f = frame(), expected = await f.call('snapshot');
+ const next = { ...structuredClone(expected), uboVersion: '1.77.0', userFilters: 'example.org##.ad' };
+ const result = await f.call('apply', { expected, next });
+ assert.equal(result.uboVersion, expected.uboVersion);
+ assert.equal(result.userFilters, next.userFilters);
+});
+test('incompatible settings schema causes no writes regardless of version', async () => {
+ const f = frame(), expected = await f.call('snapshot');
+ const next = { ...expected, uboVersion: 'other', userSettings: {} };
+ await assert.rejects(() => f.call('apply', { expected, next }), /schema/); assert.equal(f.writes.length, 0);
+});
+test('incompatible settings types are rejected before making changes', async () => {
+ const f = frame(), expected = await f.call('snapshot');
+ const next = structuredClone(expected); next.userSettings.autoUpdate = 'true'; next.uboVersion = '1.77.0';
+ await assert.rejects(() => f.call('apply', { expected, next }), /types/); assert.equal(f.writes.length, 0);
+});
+test('version-only differences are ignored when comparing contents', () => {
+ const a = snapshot(), b = { ...snapshot(), uboVersion: '1.77.4' };
+ assert.notEqual(h.canonical(a), h.canonical(b));
+ assert.equal(h.canonical(h.settingsContent(a)), h.canonical(h.settingsContent(b)));
+});
+test('different version with identical settings neither conflicts nor applies', () => {
+ const local = { digest:'new-version-hash', semanticDigest:'same-settings', data:{value:'same'} };
+ const record = { digest:'old-version-hash', semanticDigest:'same-settings', data:{value:'same'}, clock:{[B]:1} };
+ assert.equal(h.reconcile(local, {device:A, clock:{}}, [record]).action, 'adopt');
+});
+test('a real change still conflicts across versions', () => {
+ const local = { digest:'new-hash', semanticDigest:'local-edit', data:{value:'local'} };
+ const remote = { digest:'remote-hash', semanticDigest:'remote-edit', data:{value:'remote'}, clock:{[A]:1,[B]:1} };
+ assert.equal(h.reconcile(local,{device:A,digest:'base',semanticDigest:'old-settings',clock:{[A]:1}},[remote]).action,'conflict');
 });
 test('disabled module shares observers, never imports extension internals, and cleans up on last uninstall', () => {
  const observers = new Set(), host = {}, prefs = new Map(); let imports = 0;
@@ -141,11 +168,13 @@ test('disabled module shares observers, never imports extension internals, and c
  a.api.uninstall(); assert.equal(observers.size, 3); b.api.uninstall(); assert.equal(observers.size, 0); assert.equal(b.listeners.size, 0);
 });
 
-async function integration({ remote, backupError, applyError, mismatch, verified=true, fresh=true, modern=false } = {}) {
+async function integration({ remote, backupError, applyError, mismatch, verified=true, fresh=true, modern=false, initialState=null, localVersion=null } = {}) {
  const data = snapshot(), calls = [], values = new Map(), host = {};
+ if (localVersion) data.uboVersion=localVersion;
  const stateKey = 'zen-safe-close-internal.ublockSync.v1';
+ if (initialState) values.set(stateKey, JSON.stringify(initialState));
  const storage = { async get() { calls.push('cloud-read'); return remote ? { ['zenarc-ubo-v1.'+B]: await h.pack(browserGlobals, { data: remote, digest: await h.hash(browserGlobals,h.canonical(remote)), clock: {[B]:1} }) } : {}; }, async set() { calls.push('cloud-write'); } };
- const fixture = { bridge: { async call(command, payload) { calls.push(command); if (command==='snapshot') return data; if (applyError) throw Error('injected apply failure'); return mismatch ? data : payload.next; }, close() { calls.push('close'); } },
+ const fixture = { bridge: { async call(command, payload) { calls.push(command); if (command==='snapshot') return data; if (applyError) throw Error('injected apply failure'); return mismatch ? data : { ...payload.next, uboVersion: data.uboVersion }; }, close() { calls.push('close'); } },
   async backup() { calls.push('backup'); if(backupError)throw Error('disk full'); return '/profile/zenarc-ublock-backups/backup.json'; } };
  let code = moduleSource;
  const start = code.indexOf('  async function connect('), end = code.indexOf('  async function restoreLastBackup(');
@@ -188,4 +217,25 @@ test('successful local publication is queued for native Mozilla transfer', async
 
 test('supports the current Mozilla account singleton export', async()=>{
  const r=await integration({modern:true});assert(r.calls.includes('cloud-write'));assert.equal(r.status.state,'queued-for-Mozilla-sync');
+});
+
+test('cross-version remote snapshot is backed up and applied without a false mismatch', async()=>{
+ const remote=snapshot();remote.uboVersion='1.77.0';remote.userFilters='example.com##.ad';
+ const r=await integration({remote});assert(r.calls.indexOf('backup')<r.calls.indexOf('apply'));
+ assert.equal(r.status.state,'up-to-date');assert(!r.readState().pending);
+});
+
+test('existing 2.6.0 state migrates without reapplying when only uBO version changed', async()=>{
+ const remote=snapshot(), oldDigest=await h.hash(browserGlobals,h.canonical(remote));
+ const initialState={uid:'test-account',device:A,clock:{[B]:1},digest:oldDigest};
+ const r=await integration({remote,initialState,localVersion:'1.77.4'});
+ assert(!r.calls.includes('apply'));assert(!r.calls.includes('cloud-write'));
+ assert.equal(r.status.state,'up-to-date');assert(r.readState().semanticDigest);
+});
+test('missing historical baseline pauses migration without applying or publishing', async()=>{
+ const remote=snapshot();
+ const initialState={uid:'test-account',device:A,clock:{[B]:1},digest:'not-found'};
+ const r=await integration({remote,initialState,localVersion:'1.77.4'});
+ assert(!r.calls.includes('apply'));assert(!r.calls.includes('cloud-write'));
+ assert.equal(r.status.state,'paused');assert.match(r.status.error,/Cannot safely migrate/);
 });

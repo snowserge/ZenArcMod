@@ -2,7 +2,7 @@
   "id": "zen-safe-close",
   "name": "ZenArcMod",
   "description": "Protect pinned tabs, control folders and appearance, use mouse gestures, and optionally sync uBlock Origin through Mozilla.",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "supportsUnload": true,
   "scripts": {
     "zen-safe-close.uc.js": {
@@ -16,5 +16,5 @@
     "zen"
   ],
   "homepage": "https://github.com/snowserge/ZenArcMod",
-  "updatedAt": "2026-11-10T17:04:44Z"
+  "updatedAt": "2026-12-02T21:13:03Z"
 }

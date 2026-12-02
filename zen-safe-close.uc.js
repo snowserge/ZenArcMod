@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name           ZenArcMod
-// @version        2.6.0
+// @version        2.6.1
 // @description    Keep pinned tabs; unload to Zen's native empty screen.
 // @include        chrome://browser/content/browser.xhtml
 // ==/UserScript==
@@ -9,7 +9,7 @@
   "use strict";
   const win = window;
   const S = Services;
-  const VERSION = "2.6.0";
+  const VERSION = "2.6.1";
   const TAG = "[ZenArcMod]";
   if (win.location?.href !== "chrome://browser/content/browser.xhtml") return;
   if (win.__zenSafeClose) {
@@ -1813,31 +1813,32 @@
     const merge = clocks => Object.assign({}, ...clocks.flatMap(c => Object.entries(c).map(([k]) =>
       ({ [k]: Math.max(...clocks.map(v => v[k] || 0)) }))));
     const dominates = (a, b) => Object.keys(b).every(k => (a[k] || 0) >= b[k]);
-    const make = clock => ({ digest: local.digest, data: local.data,
+    const identity = entry => entry.semanticDigest || entry.digest;
+    const make = clock => ({ digest: local.digest, semanticDigest: local.semanticDigest, data: local.data,
       clock: { ...clock, [state.device]: (clock[state.device] || 0) + 1 } });
     let candidates = [...records];
-    const dirty = state.digest && state.digest !== local.digest;
+    const dirty = state.digest && (state.semanticDigest || state.digest) !== identity(local);
     if (dirty || !records.length) candidates.push(make(state.clock || {}));
     else if (state.digest) candidates.push({ ...local, clock: state.clock || {} });
     // Equal clocks with unequal payloads are corruption, not a valid winner.
     for (let i = 0; i < candidates.length; i++) for (let j = i + 1; j < candidates.length; j++) {
       if (dominates(candidates[i].clock, candidates[j].clock) && dominates(candidates[j].clock, candidates[i].clock) &&
-          candidates[i].digest !== candidates[j].digest) throw Error("Inconsistent cloud revision");
+          identity(candidates[i]) !== identity(candidates[j])) throw Error("Inconsistent cloud revision");
     }
     const heads = candidates.filter(a => !candidates.some(b => b !== a && dominates(b.clock, a.clock) && !dominates(a.clock, b.clock)));
     const clock = merge([state.clock || {}, ...candidates.map(r => r.clock)]);
-    const conflicts = new Set(heads.map(r => r.digest)).size > 1;
+    const conflicts = new Set(heads.map(identity)).size > 1;
     if (resolution === "local") return { action: "publish", record: make(clock) };
     if (resolution === "remote") {
       const remoteHeads = records.filter(a => !records.some(b => b !== a && dominates(b.clock, a.clock) && !dominates(a.clock, b.clock)));
-      if (new Set(remoteHeads.map(r => r.digest)).size !== 1) return { action: "conflict" };
+      if (new Set(remoteHeads.map(identity)).size !== 1) return { action: "conflict" };
       const r = remoteHeads[0];
       return { action: "apply-publish", record: { ...r, clock: { ...clock, [state.device]: (clock[state.device] || 0) + 1 } } };
     }
     if (conflicts) return { action: "conflict" };
     const head = heads[0];
-    if (head.digest !== local.digest) return { action: "apply", record: { ...head, clock } };
-    const published = records.some(r => r.digest === local.digest && dominates(r.clock, clock));
+    if (identity(head) !== identity(local)) return { action: "apply", record: { ...head, clock } };
+    const published = records.some(r => identity(r) === identity(local) && dominates(r.clock, clock));
     return published ? { action: "adopt", record: { ...head, clock } } : { action: "publish", record: make(clock) };
   }
   function canonical(value) {
@@ -1845,6 +1846,7 @@
     if (value && typeof value === "object") return "{" + Object.keys(value).sort().map(k => JSON.stringify(k) + ":" + canonical(value[k])).join(",") + "}";
     return JSON.stringify(value);
   }
+  function settingsContent(data) { const { uboVersion, ...content } = data; return content; }
   function validate(data) {
     if (!data || data.schema !== 1 || typeof data.uboVersion !== "string" || typeof data.userFilters !== "string") throw Error("Unsupported uBlock snapshot");
     for (const key of ["rules", "whitelist", "selectedFilterLists"]) {
@@ -1893,9 +1895,14 @@
           const current = await snapshot(), next = payload.next;
           // Compare in the parent as well; this check closes the IPC round-trip gap.
           if (JSON.stringify(current) !== JSON.stringify(payload.expected)) throw Error("Local settings changed while preparing sync");
-          if (current.uboVersion !== next.uboVersion) throw Error("Update uBlock to the same version on all devices");
           if (Object.keys(current.userSettings).sort().join() !== Object.keys(next.userSettings).sort().join() ||
               Object.keys(current.hiddenSettings).sort().join() !== Object.keys(next.hiddenSettings).sort().join()) throw Error("Incompatible uBlock settings schema");
+          const valueType = value => Array.isArray(value) ? "array" : typeof value;
+          for (const group of ["userSettings", "hiddenSettings"]) {
+            if (Object.keys(current[group]).some(key => valueType(current[group][key]) !== valueType(next[group][key]))) {
+              throw Error("Incompatible uBlock settings types");
+            }
+          }
           for (const name of Object.keys(next.userSettings).sort()) {
             // advancedUserEnabled changes popupPanelSections as a side effect;
             // apply every field, in stable order, to restore the exact snapshot.
@@ -2021,8 +2028,10 @@
         catch (e) { if (!/not ready|Wrong extension/.test(e.message) || attempt === 19) throw e;
           await new Promise(resolve => win.setTimeout(resolve, 250)); }
       }
+      // Preserve the current local state before restoring an older snapshot.
+      state.recoveryBackup = await backup(state, expected); save(state);
       const result = await bridge.call("apply", { expected, next });
-      if (canonical(result) !== canonical(next)) throw Error("Backup restoration could not be verified");
+      if (canonical(settingsContent(result)) !== canonical(settingsContent(next))) throw Error("Backup restoration could not be verified");
       delete state.pending; save(state); status("backup-restored-sync-disabled");
     } finally { bridge?.close(); shared.busy = false; }
   }
@@ -2053,6 +2062,7 @@
         if (!/^[a-f0-9]{32}$/.test(key.slice(KEY.length))) throw Error("Invalid cloud device ID");
         const record = await unpack(w, value);
         if (!record.clock[key.slice(KEY.length)]) throw Error("Missing device revision");
+        record.semanticDigest = await hash(w, canonical(settingsContent(record.data)));
         records.push(record);
       }
       if (records.length > 32) throw Error("Too many cloud devices");
@@ -2066,7 +2076,16 @@
         catch (e) { if (!/not ready|Wrong extension/.test(e.message) || attempt === 19) throw e;
           await new Promise(resolve => w.setTimeout(resolve, 250)); }
       }
-      const local = { data, digest: await hash(w, canonical(data)) };
+      const local = { data, digest: await hash(w, canonical(data)),
+        semanticDigest: await hash(w, canonical(settingsContent(data))) };
+      // Old checkpoints stored only the full digest, including uBO version.
+      // Recover the semantic baseline from the matching authenticated record.
+      if (state.digest && !state.semanticDigest) {
+        const baseline = records.find(record => record.digest === state.digest);
+        if (baseline) state.semanticDigest = baseline.semanticDigest;
+        else if (state.digest === local.digest) state.semanticDigest = local.semanticDigest;
+        else throw Error("Cannot safely migrate prior sync state; prior cloud revision unavailable");
+      }
       const resolution = owner.api.config.ublockSyncResolution;
       const plan = reconcile(local, state, records, resolution);
       if (plan.action === "conflict") { status("conflict", "Choose a version in ZenArcMod > uBlock Origin sync. For multiple conflicting cloud versions, choose local on the device to keep."); return; }
@@ -2074,13 +2093,13 @@
       if (!activeOwner() || currentAccount?.uid !== account.uid) return;
       let record = plan.record;
       // Check quotas before making any local changes, including explicit resolution.
-      const packed = await pack(w, record);
+      const { semanticDigest: ignoredDigest, ...wireRecord } = record;
+      const packed = await pack(w, wireRecord);
       if (plan.action.startsWith("apply")) {
-        if (record.data.uboVersion !== data.uboVersion) throw Error("Update uBlock to the same version on all devices");
         state.pending = await backup(state, data); state.lastBackup = state.pending; save(state);
         status("applying-cloud-settings");
         const result = validate(await bridge.call("apply", { expected: data, next: record.data }));
-        if (await hash(w, canonical(result)) !== record.digest) throw Error("Applied settings differ from the snapshot; sync paused, local backup retained");
+        if (await hash(w, canonical(settingsContent(result))) !== record.semanticDigest) throw Error("Applied settings differ from the snapshot; sync paused, local backup retained");
         delete state.pending;
       }
       if (plan.action === "publish" || plan.action === "apply-publish") {
@@ -2088,7 +2107,7 @@
         await storage.set(extension, { [KEY + state.device]: packed });
         shared.queued = true;
       }
-      delete state.pending; state.digest = record.digest; state.clock = record.clock; save(state);
+      delete state.pending; state.digest = record.digest; state.semanticDigest = record.semanticDigest; state.clock = record.clock; save(state);
       if (resolution !== "pause") owner.api.setConfig({ ublockSyncResolution: "pause" });
       status(shared.queued ? "queued-for-Mozilla-sync" : "up-to-date");
     } catch (e) { status("paused", String(e.message || e)); }
