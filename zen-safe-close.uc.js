@@ -1926,7 +1926,7 @@
   function status(value, error = "") {
     const changed = shared.status !== value || shared.error !== error;
     shared.status = value; shared.error = error;
-    if (changed && ["conflict", "paused"].includes(value)) {
+    if (changed && ["conflict", "paused", "waiting-for-cloud"].includes(value)) {
       const o = activeOwner();
       try {
         const box = o.win.gBrowser.getNotificationBox(o.win.gBrowser.selectedBrowser);
@@ -2066,6 +2066,14 @@
         records.push(record);
       }
       if (records.length > 32) throw Error("Too many cloud devices");
+      const requestedResolution = owner.api.config.ublockSyncResolution;
+      // An empty local Sync cache cannot establish that the account is empty:
+      // it may simply not have downloaded the remote records yet. Never seed
+      // from this device without an explicit choice by the user.
+      if (!records.length && requestedResolution !== "local") {
+        status("waiting-for-cloud", "Waiting for uBlock settings from Mozilla. For a new account, choose Keep this computer to initialize.");
+        return;
+      }
       bridge = await connect(w, extension, Parent);
       shared.bridge = bridge;
       // The frame script can arrive before settings.html loads.
@@ -2086,7 +2094,9 @@
         else if (state.digest === local.digest) state.semanticDigest = local.semanticDigest;
         else throw Error("Cannot safely migrate prior sync state; prior cloud revision unavailable");
       }
-      const resolution = owner.api.config.ublockSyncResolution;
+      // A device without an accepted baseline must import the remote head.
+      // Even a stale local-resolution preference cannot promote its defaults.
+      const resolution = !state.digest && records.length ? "pause" : requestedResolution;
       const plan = reconcile(local, state, records, resolution);
       if (plan.action === "conflict") { status("conflict", "Choose a version in ZenArcMod > uBlock Origin sync. For multiple conflicting cloud versions, choose local on the device to keep."); return; }
       const currentAccount = await fxAccounts.getSignedInUser();
@@ -2103,12 +2113,21 @@
         delete state.pending;
       }
       if (plan.action === "publish" || plan.action === "apply-publish") {
+        // Recheck a deliberately initialized empty cache before writing. A
+        // remote record might have arrived while the snapshot was collected.
+        if (!records.length) {
+          const latest = await storage.get(extension, null);
+          if (Object.keys(latest).some(key => key.startsWith(KEY))) {
+            status("waiting-for-cloud", "Cloud settings arrived; retrying before initialization.");
+            return;
+          }
+        }
         if (!activeOwner() || (await fxAccounts.getSignedInUser())?.uid !== account.uid) return;
         await storage.set(extension, { [KEY + state.device]: packed });
         shared.queued = true;
       }
       delete state.pending; state.digest = record.digest; state.semanticDigest = record.semanticDigest; state.clock = record.clock; save(state);
-      if (resolution !== "pause") owner.api.setConfig({ ublockSyncResolution: "pause" });
+      if (requestedResolution !== "pause") owner.api.setConfig({ ublockSyncResolution: "pause" });
       status(shared.queued ? "queued-for-Mozilla-sync" : "up-to-date");
     } catch (e) { status("paused", String(e.message || e)); }
     finally { try { bridge?.close(); } catch (_) {} shared.bridge = null; shared.busy = false; }

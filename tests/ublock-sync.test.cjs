@@ -168,18 +168,19 @@ test('disabled module shares observers, never imports extension internals, and c
  a.api.uninstall(); assert.equal(observers.size, 3); b.api.uninstall(); assert.equal(observers.size, 0); assert.equal(b.listeners.size, 0);
 });
 
-async function integration({ remote, backupError, applyError, mismatch, verified=true, fresh=true, modern=false, initialState=null, localVersion=null } = {}) {
+async function integration({ remote, backupError, applyError, mismatch, verified=true, fresh=true, modern=false, initialState=null, localVersion=null, resolution="pause", cloudAppearsOnRecheck=false } = {}) {
  const data = snapshot(), calls = [], values = new Map(), host = {};
  if (localVersion) data.uboVersion=localVersion;
  const stateKey = 'zen-safe-close-internal.ublockSync.v1';
  if (initialState) values.set(stateKey, JSON.stringify(initialState));
- const storage = { async get() { calls.push('cloud-read'); return remote ? { ['zenarc-ubo-v1.'+B]: await h.pack(browserGlobals, { data: remote, digest: await h.hash(browserGlobals,h.canonical(remote)), clock: {[B]:1} }) } : {}; }, async set() { calls.push('cloud-write'); } };
+ let readCount=0;
+ const storage = { async get() { calls.push('cloud-read'); readCount++; if (cloudAppearsOnRecheck && readCount>1) return {['zenarc-ubo-v1.'+B]:{}}; return remote ? { ['zenarc-ubo-v1.'+B]: await h.pack(browserGlobals, { data: remote, digest: await h.hash(browserGlobals,h.canonical(remote)), clock: {[B]:1} }) } : {}; }, async set() { calls.push('cloud-write'); } };
  const fixture = { bridge: { async call(command, payload) { calls.push(command); if (command==='snapshot') return data; if (applyError) throw Error('injected apply failure'); return mismatch ? data : { ...payload.next, uboVersion: data.uboVersion }; }, close() { calls.push('close'); } },
   async backup() { calls.push('backup'); if(backupError)throw Error('disk full'); return '/profile/zenarc-ublock-backups/backup.json'; } };
  let code = moduleSource;
  const start = code.indexOf('  async function connect('), end = code.indexOf('  async function restoreLastBackup(');
  code = code.slice(0,start) + '  async function connect() { return fixture.bridge; }\n  async function backup() { return fixture.backup(); }\n' + code.slice(end);
- const config = {enabled:true,ublockSync:false,ublockSyncResolution:'pause'};
+ const config = {enabled:true,ublockSync:false,ublockSyncResolution:resolution};
  const api = {sharedHost:host,config,uninstall(){},setConfig(v){Object.assign(config,v);}};
  const window = {__zenSafeClose:api,...browserGlobals,addEventListener(){},removeEventListener(){}};
  const Services = {uuid:{generateUUID:()=>A},prefs:{getStringPref:(k,d)=>values.get(k)??d,setStringPref:(k,v)=>values.set(k,v),getBoolPref:(k,d)=>d},obs:{addObserver(){},removeObserver(){}}};
@@ -191,7 +192,7 @@ async function integration({ remote, backupError, applyError, mismatch, verified
  }}});
  config.ublockSync=true;host.ublockSync.fresh=fresh;
  await window.__zenSafeCloseUBlockSync.sync();
- return {calls,status:window.__zenSafeCloseUBlockSync.status,readState:()=>JSON.parse(values.get(stateKey)||'null'),window,config,values};
+ return {calls,status:window.__zenSafeCloseUBlockSync.status,setRemote(value){remote=value;},readState:()=>JSON.parse(values.get(stateKey)||'null'),window,config,values};
 }
 test('no login or successful native sync means no extension storage access', async()=>{
  for(const options of [{verified:false},{fresh:false}]) { const r=await integration(options); assert.deepEqual(r.calls,[]); }
@@ -212,11 +213,11 @@ test('failed or mismatched apply leaves a durable recovery marker and never publ
  const before=r.calls.length;await r.window.__zenSafeCloseUBlockSync.sync();assert.equal(r.calls.length,before);}
 });
 test('successful local publication is queued for native Mozilla transfer', async()=>{
- const r=await integration();assert(r.calls.includes('cloud-write'));assert.equal(r.status.state,'queued-for-Mozilla-sync');assert(r.readState().digest);
+ const r=await integration({resolution:'local'});assert(r.calls.includes('cloud-write'));assert.equal(r.status.state,'queued-for-Mozilla-sync');assert(r.readState().digest);
 });
 
 test('supports the current Mozilla account singleton export', async()=>{
- const r=await integration({modern:true});assert(r.calls.includes('cloud-write'));assert.equal(r.status.state,'queued-for-Mozilla-sync');
+ const r=await integration({modern:true,resolution:'local'});assert(r.calls.includes('cloud-write'));assert.equal(r.status.state,'queued-for-Mozilla-sync');
 });
 
 test('cross-version remote snapshot is backed up and applied without a false mismatch', async()=>{
@@ -238,4 +239,46 @@ test('missing historical baseline pauses migration without applying or publishin
  const r=await integration({remote,initialState,localVersion:'1.77.4'});
  assert(!r.calls.includes('apply'));assert(!r.calls.includes('cloud-write'));
  assert.equal(r.status.state,'paused');assert.match(r.status.error,/Cannot safely migrate/);
+});
+
+test('a newly joined device does not upload its defaults when remote records are not yet visible', async()=>{
+ const r=await integration();assert.equal(r.status.state,'waiting-for-cloud');
+ assert(!r.calls.includes('snapshot'));assert(!r.calls.includes('cloud-write'));assert(!r.readState().digest);
+ await r.window.__zenSafeCloseUBlockSync.sync();assert(!r.calls.includes('cloud-write'));
+});
+test('a device without a baseline imports cloud even if local resolution is left selected', async()=>{
+ const remote=snapshot();remote.userFilters='known-config';
+ const r=await integration({remote,resolution:'local'});
+ assert(r.calls.indexOf('backup')<r.calls.indexOf('apply'));assert(!r.calls.includes('cloud-write'));
+ assert.equal(r.status.state,'up-to-date');assert.equal(r.config.ublockSyncResolution,'pause');
+});
+test('established device also waits when its cloud cache is unexpectedly empty', async()=>{
+ const initialState={uid:'test-account',device:A,clock:{[A]:1},digest:'old'};
+ const r=await integration({initialState});assert.equal(r.status.state,'waiting-for-cloud');
+ assert(!r.calls.includes('cloud-write'));assert(!r.calls.includes('apply'));
+});
+
+test('explicit first-device initialization stops if cloud data arrives during snapshot collection', async()=>{
+ const r=await integration({resolution:'local',cloudAppearsOnRecheck:true});
+ assert.equal(r.status.state,'waiting-for-cloud');assert(!r.calls.includes('cloud-write'));
+ assert(!r.readState().digest);
+});
+
+test('device waiting for cloud imports it on a later cycle without publishing defaults', async()=>{
+ const r=await integration();assert.equal(r.status.state,'waiting-for-cloud');
+ const cloud=snapshot();cloud.userFilters='cloud-rule';r.setRemote(cloud);
+ await r.window.__zenSafeCloseUBlockSync.sync();
+ assert(r.calls.indexOf('backup')<r.calls.indexOf('apply'));assert(!r.calls.includes('cloud-write'));
+ assert.equal(r.window.__zenSafeCloseUBlockSync.status.state,'up-to-date');
+});
+
+test('new device prefers cloud snapshot with custom lists, rules and filters to local defaults', async()=>{
+ const remote=snapshot();remote.uboVersion='1.77.4';
+ remote.selectedFilterLists=Array.from({length:11},(_,i)=>`list-${i}`).concat(['user-filters']).sort();
+ remote.userFilters=Array.from({length:15},(_,i)=>`test${i}.example##.ad`).join('\n');
+ remote.rules=['test.example * * block','no-scripting: test.example true'];
+ remote.whitelist=['trusted.example'];
+ const r=await integration({remote});
+ assert(r.calls.indexOf('backup')<r.calls.indexOf('apply'));assert(!r.calls.includes('cloud-write'));
+ assert.equal(r.status.state,'up-to-date');assert(r.readState().digest);
 });

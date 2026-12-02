@@ -298,7 +298,7 @@
   {
     "property": "zen-safe-close.ublockSyncResolution",
     "type": "dropdown",
-    "label": "Resolve a uBlock sync conflict (resets after use)",
+    "label": "Resolve a sync conflict or initialize an empty cloud (resets after use)",
     "defaultValue": "pause",
     "options": [
       {
