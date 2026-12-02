@@ -19,14 +19,17 @@ Sine JavaScript mod for Zen Browser. No Node.js is required to install or run it
 - A teal mouse trail that grows with travelled distance, with configurable color and maximum width.
 - Live settings in Sine's Configure dialog, shared between windows.
 
-## uBlock Origin sync — 2.6.0
+## uBlock Origin sync — 2.6.1
 
 Opt-in automatic synchronization through the same Mozilla account: ordinary and
 advanced uBlock settings, selected/imported filter lists, My filters, permanent
 rules and trusted sites. Local changes are sampled every 30 seconds; transfer
 between computers follows Mozilla Sync's normal schedule. No additional server,
 account or extension is required. The normal manual uBlock cloud slots are left
-intact. This feature is disabled by default on each device.
+intact. This feature is disabled by default on each device. Different uBlock
+versions are accepted when the settings schemas are compatible. A new device
+waits for cloud records before importing; when no records are visible it does
+not upload local defaults without an explicit initialization choice.
 
 The feature is opt-in and was tested automatically with simulated browser objects.
 The user reported that the beta appeared to work; the full two-device checklist
