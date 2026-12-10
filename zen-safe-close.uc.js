@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name           ZenArcMod
-// @version        2.6.1
+// @version        2.6.2
 // @description    Keep pinned tabs; unload to Zen's native empty screen.
 // @include        chrome://browser/content/browser.xhtml
 // ==/UserScript==
@@ -9,7 +9,7 @@
   "use strict";
   const win = window;
   const S = Services;
-  const VERSION = "2.6.1";
+  const VERSION = "2.6.2";
   const TAG = "[ZenArcMod]";
   if (win.location?.href !== "chrome://browser/content/browser.xhtml") return;
   if (win.__zenSafeClose) {
@@ -843,12 +843,15 @@
   const style = document.createElementNS("http://www.w3.org/1999/xhtml", "style");
   style.id = "zen-safe-close-loaded-folders";
   style.textContent = `
-    [${FLAG}] [${HIDE}] { display: none !important; }
-    [${FLAG}] [${BOX}]:not([${HIDE}]),
-    [${FLAG}] [${BOX}][${MOTION}] { display: flex !important; flex-direction: column; }
-    [${FLAG}] [${START}] { margin-top: 0 !important; }
+    /* Zen 1.26 uses #tabbrowser-tabs .tabbrowser-tab { display: flex !important; }.
+       Match its ID scope so hidden rows win; keep motion at the same scope so
+       collapsing rows remain visible only until their animation finishes. */
+    [${FLAG}] #tabbrowser-tabs [${HIDE}] { display: none !important; }
+    [${FLAG}] #tabbrowser-tabs [${BOX}]:not([${HIDE}]),
+    [${FLAG}] #tabbrowser-tabs [${BOX}][${MOTION}] { display: flex !important; flex-direction: column; }
+    [${FLAG}] #tabbrowser-tabs [${START}] { margin-top: 0 !important; }
     /* Temporary layout ownership only while a row is entering/leaving. */
-    [${FLAG}] [${MOTION}] { display: flex !important; min-height: 0 !important; overflow: clip !important; }
+    [${FLAG}] #tabbrowser-tabs [${MOTION}] { display: flex !important; min-height: 0 !important; overflow: clip !important; }
     [${FLAG}] #tabbrowser-tabs, [${FLAG}] #tabbrowser-tabs * { overflow-anchor: none !important; }
   `;
   document.documentElement.appendChild(style);

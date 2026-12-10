@@ -58,7 +58,7 @@ and gestures were registered.
 1. Back up the existing `chrome/sine-mods/zen-safe-close` folder and `chrome/sine-mods/mods.json`.
 2. Disable the existing ZenArcMod entry and restart Zen so its old hooks are removed.
 3. Install this repository through Sine. It uses the same stable mod ID, `zen-safe-close`.
-4. Restart Zen and confirm the card shows version 2.5.6 and a Configure button.
+4. Restart Zen and confirm the card shows version 2.6.2 and a Configure button.
 5. Enable updates for the mod in Sine. Existing `zen-safe-close.*` preferences remain in the browser profile.
 
 Do not run an older AutoConfig/userChrome copy alongside the Sine mod.
@@ -153,6 +153,11 @@ with zero, one and two loaded tabs. See
 
 ## Compatibility and limits
 
+- Version 2.6.2 fixes Zen 1.26b overriding hidden folder rows with its new forced
+  flex layout. With **Always show loaded tabs in collapsed folders** enabled,
+  collapsed folders again hide sleeping rows and keep loaded rows visible.
+  Folder motion retains its temporary display override until the animation ends.
+  See [Zen 1.26 folder regression](tests/zen-1.26-folders.md).
 - Uses privileged Zen and Firefox internals; browser updates may require adjustments.
 - Zen 1.23.4b was the user's development environment. A complete cross-platform compatibility matrix has not been verified.
 - Split View and Glance tabs are protected from removal but are not automatically discarded by this mod.
